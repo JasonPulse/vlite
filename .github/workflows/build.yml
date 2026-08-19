@@ -1,0 +1,142 @@
+name: build
+
+# The jar IS the firmware, so "new firmware released" and "new image" are the same
+# event: drop the jar in vendor/, commit, and this does the rest.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'vendor/**'
+      - 'src/**'
+      - 'Dockerfile'
+      - '.github/workflows/build.yml'
+  pull_request:
+    paths:
+      - 'vendor/**'
+      - 'src/**'
+      - 'Dockerfile'
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      image: ${{ steps.version.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The tag is read out of the jar, never passed in, so it cannot drift from
+      # the firmware the image will actually push to your endpoints.
+      # version.sh is the single source of truth, shared with build.sh, so a local
+      # build and a CI build can never disagree about what they produced. It fails
+      # on a mislabelled jar, on two jars, on encoder/decoder disagreement, and on
+      # anything that would not be a legal image tag.
+      - name: Resolve version from the VLite jar
+        id: version
+        run: |
+          set -euo pipefail
+          version=$(./version.sh)
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "version=$version"                     >> "$GITHUB_OUTPUT"
+          echo "image=${REGISTRY}/${owner}/vlite"     >> "$GITHUB_OUTPUT"
+          echo "### VLite \`$version\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      # Build the native arch first and smoke test it. Boot.java is compiled
+      # against the vendor jar, so a Visionary refactor fails right here rather
+      # than as a crashloop on the cluster.
+      - name: Build (amd64, for test)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: vlite:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          want="${{ steps.version.outputs.version }}"
+          docker run -d --name vlite-test -p 8080:8080 vlite:test
+
+          # Poll both signals rather than sleeping: the boot banner and the log
+          # driver that carries it are asynchronous to the HTTP listener, so a
+          # single-shot grep races and flakes.
+          booted=0; serving=0
+          for _ in $(seq 1 40); do
+            docker logs vlite-test >/tmp/boot.log 2>&1 || true
+            grep -aq "bundled firmware  encoder=$want  decoder=$want" /tmp/boot.log && booted=1
+            [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/login || true)" = "200" ] && serving=1
+            [ "$booted" = 1 ] && [ "$serving" = 1 ] && break
+            sleep 3
+          done
+
+          echo "--- boot log ---"
+          grep -a '\[boot\]' /tmp/boot.log || true
+
+          # Web server up and JSPs compiling.
+          [ "$serving" = 1 ] || { echo "::error::/login never returned 200"; cat /tmp/boot.log; exit 1; }
+          # The image must carry the firmware its tag claims.
+          [ "$booted" = 1 ] || { echo "::error::boot log does not report firmware $want"; cat /tmp/boot.log; exit 1; }
+
+          # Login, then exercise discovery and the firmware extraction path.
+          curl -sf -c /tmp/cj -b /tmp/cj -X POST -d 'action=login&user=admin&pass=admin' \
+            -o /dev/null http://localhost:8080/login
+          curl -sf -c /tmp/cj -b /tmp/cj -o /dev/null http://localhost:8080/config
+          docker exec vlite-test test -s /data/firmware_E
+          docker exec vlite-test test -s /data/firmware_D
+
+          docker rm -f vlite-test
+          echo "smoke test passed"
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Your cluster is mixed: redmage is amd64, the mage nodes are arm64.
+      - name: Build and push (multi-arch)
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.version.outputs.image }}:${{ steps.version.outputs.version }}
+            ${{ steps.version.outputs.image }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Report the image to deploy
+        if: github.event_name != 'pull_request'
+        run: |
+          image='${{ steps.version.outputs.image }}:${{ steps.version.outputs.version }}'
+          {
+            echo
+            echo "Pushed \`$image\`. Roll it out when you're ready:"
+            echo
+            echo '```'
+            echo "kubectl -n vlite set image deploy/vlite vlite=$image"
+            echo '```'
+            echo
+            echo "Or bump the \`image:\` line in \`k8s/vlite.yaml\` and let ArgoCD sync."
+          } >> "$GITHUB_STEP_SUMMARY"

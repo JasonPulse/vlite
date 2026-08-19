@@ -1,0 +1,4 @@
+# The vendor jar IS the firmware payload and CI builds from it, so it must be
+# committed. ~32 MB per release: under GitHub's 100 MB limit, over the 50 MB
+# warning. If the history gets uncomfortable after a few releases, switch to
+# Git LFS with:  git lfs track "vendor/*.jar"

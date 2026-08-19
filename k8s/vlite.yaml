@@ -1,0 +1,127 @@
+# Visionary VLite on k3s.
+#
+# Networking is the whole problem here. VLite discovers endpoints by sending UDP
+# multicast to 226.1.2.20:8000 from a socket explicitly bound to one interface's
+# address; devices answer *unicast* back to that address and ephemeral port.
+# Flannel/pod networking does not carry that, so the pod needs a real presence on
+# the AV VLAN. That is what the macvlan attachment below provides.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vlite
+---
+# EDIT ME: "master" must be the node NIC facing the AV VLAN, and the address must
+# be a free IP on the AV device subnet. If the devices are on a tagged VLAN, point
+# master at that VLAN subinterface (e.g. eth0.60) rather than eth0.
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: vlan-av
+  namespace: vlite
+spec:
+  config: |-
+    {
+      "cniVersion": "0.3.1",
+      "type": "macvlan",
+      "master": "eth0",
+      "mode": "bridge",
+      "ipam": {
+        "type": "static",
+        "addresses": [
+          { "address": "172.25.75.71/24", "gateway": "172.25.75.1" }
+        ]
+      }
+    }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vlite-data
+  namespace: vlite
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: longhorn
+  resources:
+    requests:
+      # Presets are tiny; the bulk is the two firmware images VLite unpacks from
+      # its own jar (~25 MB) plus the Tomcat JSP work directory.
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vlite
+  namespace: vlite
+spec:
+  replicas: 1
+  strategy:
+    # Single writer: one PVC, and two instances would both answer discovery.
+    type: Recreate
+  selector:
+    matchLabels: { app: vlite }
+  template:
+    metadata:
+      labels: { app: vlite }
+      annotations:
+        k8s.v1.cni.cncf.io/networks: vlan-av
+    spec:
+      # macvlan master must exist on the node, and the static IPAM above hands out
+      # a single address, so pin the pod to one node.
+      nodeSelector:
+        kubernetes.io/hostname: redmage
+      containers:
+        - name: vlite
+          image: ghcr.io/OWNER/vlite:3.19.14
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: VLITE_PORT
+              value: "8080"
+            # The Multus attachment lands on net1 while flannel keeps eth0. VLite
+            # otherwise picks whichever interface it enumerated last, so pin it --
+            # this is the containerised equivalent of the GUI's "Network Interface" menu.
+            - name: VLITE_INTERFACE
+              value: "net1"
+            # HTTP Basic password VLite presents to the encoders/decoders.
+            # This is NOT the web UI login (see README).
+            - name: VLITE_DEVICE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: vlite-device-credentials
+                  key: password
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet: { path: /login, port: http }
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /login, port: http }
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          resources:
+            requests: { cpu: 200m, memory: 512Mi }
+            # Bulk firmware pushes fan out one HTTP POST thread per endpoint.
+            limits:   { memory: 1Gi }
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: vlite-data
+---
+# Reachable from the pod network / other cluster workloads. Browsing directly to
+# the macvlan IP (172.25.75.71:8080) also works and bypasses this entirely.
+apiVersion: v1
+kind: Service
+metadata:
+  name: vlite
+  namespace: vlite
+spec:
+  selector: { app: vlite }
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
