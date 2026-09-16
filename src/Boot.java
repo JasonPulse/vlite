@@ -4,6 +4,7 @@ import com.vsiptv.VLite.VersionService;
 import org.apache.catalina.startup.Tomcat;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.List;
 
 /**
@@ -28,9 +29,7 @@ public class Boot {
         String devicePassword = env("VLITE_DEVICE_PASSWORD", "admin");
         String wantNic  = System.getenv("VLITE_INTERFACE");
 
-        // PresetService, NetworkService.saveNetworkInterface and the port/password
-        // writers all assume a relative "Presets" directory exists.
-        new File("Presets").mkdirs();
+        requireWritableWorkingDir();
 
         // Values MainJFrame's constructor would normally populate. The servlets read
         // these statics straight through to the JSPs.
@@ -61,6 +60,42 @@ public class Boot {
                 + " advertising " + NetworkService.getSelectedHostAddress());
 
         tomcat.getServer().await();
+    }
+
+    /**
+     * VLite assumes its working directory is writable and never checks. It keeps
+     * presets in ./Presets, unpacks the device firmware images into ., and Tomcat
+     * compiles JSPs into ./tomcat.<port>. When the directory is read-only, nothing
+     * complains until something deep in the app tries to open a file for writing --
+     * saveNetworkInterface throws FileNotFoundException on "Presets/Interface",
+     * which points at the wrong problem entirely.
+     *
+     * Check it once, up front, and say what to do about it.
+     */
+    private static void requireWritableWorkingDir() throws IOException {
+        File presets = new File("Presets");
+        if (!presets.isDirectory() && !presets.mkdirs()) {
+            throw new IOException(workingDirHelp("could not create " + presets.getAbsolutePath()));
+        }
+        // The directory can exist and still be read-only, so prove it with a write.
+        try {
+            File probe = File.createTempFile("vlite-preflight", ".tmp", presets);
+            probe.delete();
+        } catch (IOException e) {
+            throw new IOException(workingDirHelp("could not write inside " + presets.getAbsolutePath()), e);
+        }
+    }
+
+    private static String workingDirHelp(String what) {
+        return String.format(
+                "VLite needs a writable working directory, but %s.%n"
+              + "  working directory: %s%n"
+              + "  running as user:   %s%n"
+              + "If this is a mounted volume, the mount is probably owned by root while the%n"
+              + "container runs unprivileged. Set the pod's securityContext.fsGroup to 10001%n"
+              + "so the volume is group-writable:%n"
+              + "  spec.template.spec.securityContext: { runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001 }",
+                what, System.getProperty("user.dir"), System.getProperty("user.name"));
     }
 
     /**

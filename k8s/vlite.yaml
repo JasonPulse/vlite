@@ -66,6 +66,13 @@ spec:
       annotations:
         k8s.v1.cni.cncf.io/networks: vlan-av
     spec:
+      # The image runs unprivileged as uid 10001. A PVC mounts root-owned 0755, so
+      # without fsGroup the app cannot create Presets/, unpack firmware, or let
+      # Tomcat compile JSPs. fsGroup makes the volume group-writable on mount.
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
       # macvlan master must exist on the node, and the static IPAM above hands out
       # a single address, so pin the pod to one node.
       nodeSelector:
